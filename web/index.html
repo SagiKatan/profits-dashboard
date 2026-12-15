@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f766e">
+<title>לוח בקרה לרווחי פרויקטים</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="styles.css">
+<script>
+  // Apply the saved theme before first paint
+  try { var t = localStorage.getItem("profits-theme"); if (t) document.documentElement.setAttribute("data-theme", t); } catch (e) {}
+</script>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <h1 class="brand">רווחי פרויקטים</h1>
+      <div class="topbar-actions">
+        <span id="saveStatus" class="save-status" aria-live="polite"></span>
+        <button id="themeToggle" class="btn btn-ghost icon-btn" title="מצב בהיר/כהה">🌙</button>
+        <div id="userBox" class="user-box" hidden>
+          <span id="userEmail" class="user-email"></span>
+          <span id="userRole" class="role-badge"></span>
+          <button id="signOutBtn" class="btn btn-ghost btn-small">יציאה</button>
+        </div>
+      </div>
+    </header>
+
+    <nav id="nav" class="nav" hidden></nav>
+
+    <main id="content" class="content">
+      <div class="empty-state"><p>טוען…</p></div>
+    </main>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+# Pings the Supabase database twice a week so the free project is never
+# paused for inactivity. Needs two repository secrets (Settings -> Secrets
+# and variables -> Actions): SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY.
+name: Keep Supabase alive
+
+on:
+  schedule:
+    - cron: "17 6 * * 1,4"   # Monday and Thursday, 06:17 UTC
+  workflow_dispatch:          # lets you run it by hand from the Actions tab
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call keep_alive()
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          curl --fail-with-body -sS -X POST "$SUPABASE_URL/rest/v1/rpc/keep_alive" \
+            -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \
+            -H "Content-Type: application/json" \
+            -d '{}'

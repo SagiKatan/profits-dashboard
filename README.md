@@ -1,0 +1,10 @@
+# Profits Dashboard
+
+לוח בקרה לרווחי פרויקטים. האתר סטטי (GitHub Pages), והנתונים, ההתחברות וההרשאות ב-Supabase.
+
+- `web/` – האתר עצמו (HTML/CSS/JS, בלי שלב build)
+- `supabase/schema.sql` – מבנה ה-DB, תפקידים וחוקי הרשאה (RLS)
+- `.github/workflows/deploy-pages.yml` – פרסום `web/` ל-GitHub Pages בכל push
+- `.github/workflows/keep-supabase-alive.yml` – פינג פעמיים בשבוע כדי שהפרויקט החינמי לא יושהה
+
+`web/config.js` לא נשמר בריפו. בזמן הפרסום הוא נכתב מתוך ה-Secrets של הריפו: `SUPABASE_URL` ו-`SUPABASE_PUBLISHABLE_KEY`. ההגנה על הנתונים נעשית ב-DB.
