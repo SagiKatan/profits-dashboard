@@ -1,18 +1,25 @@
-# Pings the Supabase database twice a week so the free project is never
-# paused for inactivity. Needs two repository secrets (Settings -> Secrets
-# and variables -> Actions): SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY.
+# Keeps the free Supabase project active:
+#  - twice a day (08:00 and 20:00 Israel winter time) it runs keep_alive(), a database
+#    function that runs SELECT queries on the main tables and returns only a timestamp;
+#  - once a month it commits a one-line file, because GitHub turns off scheduled
+#    workflows in a public repo after 60 days with no activity.
+# Needs two repository secrets: SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY.
 name: Keep Supabase alive
 
 on:
   schedule:
-    - cron: "17 6 * * 1,4"   # Monday and Thursday, 06:17 UTC
-  workflow_dispatch:          # lets you run it by hand from the Actions tab
+    - cron: "0 6,18 * * *"   # twice a day (UTC)
+    - cron: "30 5 1 * *"     # 1st of every month: repository heartbeat
+  workflow_dispatch:          # run by hand from the Actions tab
+
+permissions:
+  contents: write
 
 jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Call keep_alive()
+      - name: Run SELECT queries through keep_alive()
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
@@ -21,3 +28,18 @@ jobs:
             -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \
             -H "Content-Type: application/json" \
             -d '{}'
+          echo
+
+  heartbeat:
+    if: github.event.schedule == '30 5 1 * *' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Commit a monthly heartbeat
+        run: |
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/heartbeat.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add .github/heartbeat.txt
+          git commit -m "Monthly heartbeat (keeps scheduled workflows on)" || echo "nothing to commit"
+          git push

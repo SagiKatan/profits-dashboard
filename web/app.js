@@ -312,8 +312,8 @@
   // =====================================================================
   async function loadOverview() {
     var res = await Promise.all([
-      q(sb.from("customers").select("id, name").order("name")),
-      q(sb.from("projects").select("id, name, invoice_number, customer_id, project_date")),
+      q(sb.from("customers").select("id, name, tax_id, phone").order("name")),
+      q(sb.from("projects").select("id, name, invoice_number, customer_id, project_date, quote_number")),
       q(sb.from("project_totals").select("*"))
     ]);
     var customers = res[0], projects = res[1], totals = res[2];
@@ -331,13 +331,15 @@
   // Projects list
   // =====================================================================
   async function projectsView() {
-    var data = await loadOverview();
-    var actions = me.canEdit ? newProjectForm(data.customers) : null;
+    var res = await Promise.all([loadOverview(), q(sb.from("project_work_days").select("project_id"))]);
+    var data = res[0];
+    var dayCount = {}; res[1].forEach(function (r) { dayCount[r.project_id] = (dayCount[r.project_id] || 0) + 1; });
+    var actions = me.canEdit ? h("div", { style: "display:flex;gap:8px;flex-wrap:wrap" }, newProjectForm(), quoteImportButton()) : null;
     var root = page("פרויקטים", actions);
 
     var search = h("input", { type: "search", placeholder: "חיפוש לפי פרויקט או לקוח…" });
     var tbody = h("tbody");
-    var cols = ["פרויקט", "לקוח", "תאריך", "הכנסות"];
+    var cols = ["פרויקט", "לקוח", "תאריך", "ימי עבודה", "הכנסות"];
     if (me.canSalaries) cols.push("רווח");
     cols.push("נותר לתשלום");
 
@@ -346,7 +348,8 @@
       tbody.innerHTML = "";
       var list = data.projects.filter(function (p) {
         if (!term) return true;
-        return p.name.indexOf(term) !== -1 || (p.customer && p.customer.name.indexOf(term) !== -1);
+        return p.name.indexOf(term) !== -1 || (p.customer && p.customer.name.indexOf(term) !== -1) ||
+          (p.quote_number && p.quote_number.indexOf(term) !== -1);
       });
       if (!list.length) {
         append(tbody, h("tr", {}, h("td", { colspan: cols.length, class: "hint", text: data.projects.length ? "לא נמצאו פרויקטים" : "אין עדיין פרויקטים." })));
@@ -354,9 +357,11 @@
       }
       list.forEach(function (p) {
         var tr = h("tr", { class: "clickable", onclick: function () { location.hash = "#/project/" + p.id; } },
-          h("td", { "data-label": "פרויקט" }, h("strong", { text: p.name })),
+          h("td", { "data-label": "פרויקט" }, h("strong", { text: p.name }),
+            p.quote_number ? h("div", { class: "hint", style: "margin:0", text: "הצעת מחיר " + p.quote_number }) : null),
           h("td", { "data-label": "לקוח", text: p.customer ? p.customer.name : "ללא לקוח" }),
           h("td", { "data-label": "תאריך", text: fmtDate(p.project_date) || "—" }),
+          h("td", { class: "num", "data-label": "ימי עבודה", text: String(dayCount[p.id] || 0) }),
           h("td", { class: "num", "data-label": "הכנסות", text: fmt(p.t.total_incomes) })
         );
         if (me.canSalaries) append(tr, h("td", { class: "num " + signClass(p.t.profit), "data-label": "רווח", text: fmt(p.t.profit) }));
@@ -376,7 +381,23 @@
     ));
   }
 
-  function newProjectForm(customers) {
+  // Creates a project with the same defaults as the old app: fuel and food rows,
+  // and every active worker with 0 days. Returns the new id.
+  async function createProject(fields) {
+    var created = await saver.now(function () {
+      return q(sb.from("projects").insert(fields).select("id").single());
+    });
+    var workers = await q(sb.from("workers").select("id, name").eq("active", true).order("name"));
+    await saver.now(function () {
+      return Promise.all([
+        q(sb.from("project_other_expenses").insert(DEFAULT_OTHER.map(function (n, i) { return { project_id: created.id, name: n, amount: 0, position: i + 1 }; }))),
+        workers.length ? q(sb.from("project_workers").insert(workers.map(function (w, i) { return { project_id: created.id, worker_id: w.id, name: w.name, working_days: 0, position: i + 1 }; }))) : null
+      ]);
+    });
+    return created.id;
+  }
+
+  function newProjectForm() {
     var input = h("input", { type: "text", placeholder: "שם הפרויקט החדש", maxlength: "120" });
     var btn = h("button", { class: "btn btn-primary", type: "submit", text: "+ פרויקט חדש" });
     var form = h("form", { class: "inline-form", style: "display:flex;gap:8px;flex-wrap:wrap" }, input, btn);
@@ -386,21 +407,177 @@
       if (!name) { input.focus(); return; }
       btn.disabled = true;
       try {
-        var created = await saver.now(function () {
-          return q(sb.from("projects").insert({ name: name }).select("id").single());
-        });
-        // Same defaults as the old app: fuel and food rows, and every active worker with 0 days
-        var workers = await q(sb.from("workers").select("id, name").eq("active", true).order("name"));
-        await saver.now(function () {
-          return Promise.all([
-            q(sb.from("project_other_expenses").insert(DEFAULT_OTHER.map(function (n, i) { return { project_id: created.id, name: n, amount: 0, position: i + 1 }; }))),
-            workers.length ? q(sb.from("project_workers").insert(workers.map(function (w, i) { return { project_id: created.id, worker_id: w.id, name: w.name, working_days: 0, position: i + 1 }; }))) : null
-          ]);
-        });
-        location.hash = "#/project/" + created.id;
+        var newId = await createProject({ name: name });
+        location.hash = "#/project/" + newId;
       } catch (err) { btn.disabled = false; }
     });
     return form;
+  }
+
+  // =====================================================================
+  // New project from a price quote PDF
+  // =====================================================================
+  function quoteImportButton() {
+    var file = h("input", { type: "file", accept: "application/pdf,.pdf", style: "display:none" });
+    var btn = h("button", { class: "btn btn-secondary", type: "button", text: "📄 פרויקט מהצעת מחיר" });
+    btn.addEventListener("click", function () { file.click(); });
+    file.addEventListener("change", function () {
+      var f = file.files && file.files[0];
+      file.value = "";
+      if (f) quoteImportView(f).catch(showError);
+    });
+    return h("span", {}, btn, file);
+  }
+
+  async function quoteImportView(file) {
+    contentEl.innerHTML = "";
+    append(contentEl, h("div", { class: "empty-state" }, h("p", { text: "קורא את הצעת המחיר…" })));
+    var parsed, existing;
+    var res = await Promise.all([
+      window.QuoteParser.parseFile(file),
+      q(sb.from("customers").select("id, name, tax_id").order("name")),
+      q(sb.from("projects").select("id, name, quote_number"))
+    ]);
+    parsed = res[0]; var customers = res[1]; existing = res[2];
+
+    var root = page("פרויקט חדש מהצעת מחיר", h("a", { class: "btn btn-secondary btn-small", href: "#/projects", text: "ביטול" }));
+    append(root, h("p", { class: "hint", style: "margin-top:-8px;margin-bottom:16px",
+      text: "זה מה שזוהה בקובץ " + file.name + ". אפשר לתקן כל שדה לפני היצירה. שורות ההצעה ייכנסו לפרויקט כהכנסות." }));
+
+    var warnings = (parsed.warnings || []).slice();
+    var dup = parsed.quoteNumber && existing.filter(function (p) { return p.quote_number === parsed.quoteNumber; })[0];
+    if (dup) warnings.unshift("כבר יש פרויקט מהצעת מחיר " + parsed.quoteNumber + ": \"" + dup.name + "\". אם תמשיך, ייווצר פרויקט נוסף.");
+    if (warnings.length) append(root, h("div", { class: "notice" }, h("ul", { style: "margin:0;padding-inline-start:18px" },
+      warnings.map(function (w) { return h("li", { text: w }); }))));
+
+    // ---- Quote header fields ----
+    var cust = parsed.customer || {};
+    var match = customers.filter(function (c) { return cust.taxId && c.tax_id === cust.taxId; })[0] ||
+                customers.filter(function (c) { return cust.name && c.name === cust.name; })[0];
+    var custSel = h("select", {},
+      cust.name && !match ? h("option", { value: "new", text: "לקוח חדש: " + cust.name }) : null,
+      h("option", { value: "", text: "— ללא לקוח —" }),
+      customers.map(function (c) { return h("option", { value: String(c.id), text: c.name }); }));
+    custSel.value = match ? String(match.id) : (cust.name ? "new" : "");
+
+    var baseName = parsed.subject ? parsed.subject + (parsed.quoteNumber ? " (" + parsed.quoteNumber + ")" : "") :
+      (parsed.quoteNumber ? "הצעת מחיר " + parsed.quoteNumber : file.name.replace(/\.pdf$/i, ""));
+    var nameIn = h("input", { type: "text", value: baseName });
+    var numIn = h("input", { type: "text", value: parsed.quoteNumber || "" });
+    var dateIn = h("input", { type: "date", value: parsed.quoteDate || "" });
+
+    append(root, h("div", { class: "card" }, h("div", { class: "form-grid" },
+      h("div", { class: "field" }, h("label", { text: "שם הפרויקט" }), nameIn),
+      h("div", { class: "field" }, h("label", { text: "לקוח" }), custSel,
+        cust.taxId ? h("span", { class: "hint", style: "margin:0", text: "ח.פ " + cust.taxId + (cust.phone ? " · טלפון " + cust.phone : "") }) : null),
+      h("div", { class: "field" }, h("label", { text: "מספר הצעת מחיר" }), numIn),
+      h("div", { class: "field" }, h("label", { text: "תאריך (ייקבע כתאריך הפרויקט)" }), dateIn)
+    )));
+
+    // ---- Items ----
+    var rows = (parsed.items || []).map(function (it) { return { title: it.title, amount: it.quantity, price: it.unitPrice }; });
+    var tbody = h("tbody");
+    var sumEl = h("span");
+    function refreshSum() {
+      var s = rows.reduce(function (a, r) { return a + num(r.amount) * num(r.price); }, 0);
+      sumEl.textContent = fmt(s);
+      sumEl.className = parsed.subtotal !== null && parsed.subtotal !== undefined && Math.abs(s - parsed.subtotal) > 0.01 ? "neg" : "";
+    }
+    function draw() {
+      tbody.innerHTML = "";
+      rows.forEach(function (r) {
+        function inp(key, type) {
+          var el = h("input", { type: type, value: r[key], step: type === "number" ? "any" : null, inputmode: type === "number" ? "decimal" : null });
+          el.addEventListener("input", function () { r[key] = type === "number" ? num(el.value) : el.value; tot.textContent = fmt(num(r.amount) * num(r.price)); refreshSum(); });
+          return el;
+        }
+        var tot = h("span", { text: fmt(num(r.amount) * num(r.price)) });
+        append(tbody, h("tr", {},
+          h("td", { "data-label": "פירוט" }, inp("title", "text")),
+          h("td", { class: "num", "data-label": "כמות" }, inp("amount", "number")),
+          h("td", { class: "num", "data-label": "מחיר ליחידה" }, inp("price", "number")),
+          h("td", { class: "num", "data-label": "סה״כ" }, tot),
+          h("td", { class: "actions" }, h("button", { class: "btn btn-ghost btn-small btn-danger", type: "button", text: "✕",
+            onclick: function () { rows.splice(rows.indexOf(r), 1); draw(); } }))));
+      });
+      refreshSum();
+    }
+    draw();
+    var totalsNote = parsed.subtotal !== null && parsed.subtotal !== undefined
+      ? "בהצעה: לפני מע״מ " + fmt(parsed.subtotal) + (parsed.total !== null ? " · כולל מע״מ " + fmt(parsed.total) : "") + ". הפרויקט נשמר לפני מע״מ, כמו שאר ההכנסות."
+      : "";
+    append(root, h("div", { class: "card" },
+      h("h2", { text: "שורות ההצעה (" + rows.length + ")" }),
+      h("div", { class: "table-wrap" }, h("table", { class: "stack" },
+        h("thead", {}, h("tr", {}, h("th", { text: "פירוט" }), h("th", { class: "num", text: "כמות" }), h("th", { class: "num", text: "מחיר ליחידה" }), h("th", { class: "num", text: "סה״כ" }), h("th"))),
+        tbody,
+        h("tfoot", {}, h("tr", {}, h("td", { colspan: 3, text: "סה״כ שורות" }), h("td", { class: "num", colspan: 2 }, sumEl))))),
+      h("button", { class: "btn btn-secondary btn-small add-row", type: "button", text: "+ הוספת שורה",
+        onclick: function () { rows.push({ title: "", amount: 1, price: 0 }); draw(); } }),
+      totalsNote ? h("p", { class: "hint", text: totalsNote }) : null));
+
+    // ---- Create ----
+    var createBtn = h("button", { class: "btn btn-primary", type: "button", text: "יצירת הפרויקט" });
+    append(root, h("div", { style: "display:flex;gap:8px;flex-wrap:wrap" }, createBtn,
+      h("a", { class: "btn btn-secondary", href: "#/projects", text: "ביטול" })));
+    createBtn.addEventListener("click", async function () {
+      var name = nameIn.value.trim();
+      if (!name) { nameIn.focus(); return; }
+      createBtn.disabled = true; createBtn.textContent = "יוצר…";
+      try {
+        // Keep project names unique
+        var names = {}; existing.forEach(function (p) { names[p.name] = true; });
+        var finalName = name, n = 2;
+        while (names[finalName]) finalName = name + " (" + (n++) + ")";
+
+        var customerId = null;
+        if (custSel.value === "new") {
+          var c = await saver.now(function () {
+            return q(sb.from("customers").insert({ name: cust.name, tax_id: cust.taxId || "", phone: cust.phone || "" }).select("id").single());
+          });
+          customerId = c.id;
+        } else if (custSel.value) {
+          customerId = Number(custSel.value);
+          var chosen = customers.filter(function (x) { return x.id === customerId; })[0];
+          if (chosen && !chosen.tax_id && cust.taxId) {
+            await saver.now(function () { return q(sb.from("customers").update({ tax_id: cust.taxId, phone: cust.phone || "" }).eq("id", customerId)); });
+          }
+        }
+        var newId = await createProject({
+          name: finalName, customer_id: customerId, project_date: dateIn.value || null,
+          quote_number: numIn.value.trim(), quote_date: dateIn.value || null, quote_subject: parsed.subject || ""
+        });
+        var lines = rows.filter(function (r) { return String(r.title).trim() || num(r.price); });
+        if (lines.length) {
+          await saver.now(function () {
+            return q(sb.from("project_incomes").insert(lines.map(function (r, i) {
+              return { project_id: newId, position: i + 1, title: String(r.title).trim(), amount: num(r.amount), price: num(r.price), description: "" };
+            })));
+          });
+        }
+        // Keep the original PDF with the project
+        try {
+          var path = newId + "/quote-" + (numIn.value.trim() || "file") + ".pdf";
+          await saver.now(async function () {
+            var up = await sb.storage.from("quotes").upload(path, file, { contentType: "application/pdf", upsert: true });
+            if (up.error) throw up.error;
+            return q(sb.from("projects").update({ quote_pdf_path: path }).eq("id", newId));
+          });
+        } catch (e) { console.warn("PDF upload failed", e); }
+        location.hash = "#/project/" + newId;
+      } catch (err) {
+        createBtn.disabled = false; createBtn.textContent = "יצירת הפרויקט";
+      }
+    });
+  }
+
+  async function openQuotePdf(path) {
+    var w = window.open("", "_blank");
+    try {
+      var res = await sb.storage.from("quotes").createSignedUrl(path, 300);
+      if (res.error) throw res.error;
+      if (w) w.location = res.data.signedUrl; else location.href = res.data.signedUrl;
+    } catch (err) { if (w) w.close(); saver.show("error", errText(err)); }
   }
 
   // =====================================================================
@@ -415,13 +592,18 @@
       q(sb.from("project_workers").select("*").eq("project_id", id).order("position")),
       q(sb.from("project_incomes").select("*").eq("project_id", id).order("position")),
       q(sb.from("project_payments").select("*").eq("project_id", id).order("position")),
-      q(sb.from("workers").select("id, name, active").order("name"))
+      q(sb.from("workers").select("id, name, active").order("name")),
+      q(sb.from("project_work_days").select("*").eq("project_id", id).order("work_date", { ascending: false }))
     ]);
     var p = res[0];
     if (!p) { page("הפרויקט לא נמצא"); return; }
     var customers = res[1];
     var d = { products: res[2], other: res[3], workers: res[4], incomes: res[5], payments: res[6] };
     var allWorkers = res[7];
+    var days = res[8];
+    var dayItems = days.length
+      ? await q(sb.from("project_work_day_items").select("*").in("work_day_id", days.map(function (x) { return x.id; })))
+      : [];
 
     if (me.canSalaries && d.workers.length) {
       var sal = await q(sb.from("project_worker_salaries").select("*").in("project_worker_id", d.workers.map(function (w) { return w.id; })));
@@ -439,6 +621,27 @@
     var titleEl = root.querySelector(".page-head h2");
 
     // ---- Header fields ----
+    var quoteIn = h("input", { type: "text", value: p.quote_number || "", readonly: ro });
+    quoteIn.addEventListener("input", function () { saveField("projects", id, "quote_number", quoteIn.value.trim()); });
+    var pdfLink = h("a", { href: "#", hidden: !p.quote_pdf_path, text: "📄 פתיחת הצעת המחיר",
+      onclick: function (e) { e.preventDefault(); openQuotePdf(p.quote_pdf_path); } });
+    var pdfAttach = null;
+    if (me.canEdit) {
+      var pdfFile = h("input", { type: "file", accept: "application/pdf,.pdf", style: "display:none" });
+      var pdfAttachText = h("span", { text: p.quote_pdf_path ? "החלפת קובץ" : "צירוף PDF של ההצעה" });
+      pdfAttach = h("a", { href: "#", onclick: function (e) { e.preventDefault(); pdfFile.click(); } }, pdfAttachText, pdfFile);
+      pdfFile.addEventListener("change", async function () {
+        var f = pdfFile.files && pdfFile.files[0]; pdfFile.value = "";
+        if (!f) return;
+        var path = id + "/quote-" + (quoteIn.value.trim() || "file") + ".pdf";
+        await saver.now(async function () {
+          var up = await sb.storage.from("quotes").upload(path, f, { contentType: "application/pdf", upsert: true });
+          if (up.error) throw up.error;
+          return q(sb.from("projects").update({ quote_pdf_path: path }).eq("id", id));
+        });
+        p.quote_pdf_path = path; pdfLink.hidden = false; pdfAttachText.textContent = "החלפת קובץ";
+      });
+    }
     var nameIn = h("input", { type: "text", value: p.name, readonly: ro });
     nameIn.addEventListener("input", function () {
       var v = nameIn.value.trim(); if (!v) return;
@@ -468,7 +671,9 @@
       h("div", { class: "field" }, h("label", { text: "מספר חשבונית מס" }), invIn),
       h("div", { class: "field" }, h("label", { text: "לקוח" }), custSel,
         me.canEdit ? h("a", { href: "#/customers", class: "hint", text: "ניהול לקוחות" }) : null),
-      h("div", { class: "field" }, h("label", { text: "תאריך הפרויקט" }), dateIn)
+      h("div", { class: "field" }, h("label", { text: "תאריך הפרויקט" }), dateIn),
+      h("div", { class: "field" }, h("label", { text: "מספר הצעת מחיר" }), quoteIn,
+        h("span", { class: "hint", style: "margin:0;display:flex;gap:10px;flex-wrap:wrap" }, pdfLink, pdfAttach))
     )));
 
     // ---- Stats ----
@@ -509,6 +714,21 @@
       });
       Object.keys(footEls).forEach(function (k) { footEls[k].textContent = fmt(t[k]); });
     }
+
+    // ---- Work days ----
+    function doneQty(incomeId, exceptDayId) {
+      return dayItems.reduce(function (s, it) {
+        return it.income_id === incomeId && it.work_day_id !== exceptDayId ? s + num(it.quantity) : s;
+      }, 0);
+    }
+    function progressText(r) {
+      var done = doneQty(r.id), planned = num(r.amount);
+      if (!done) return planned ? "0 מתוך " + fmt(planned) : "—";
+      var pct = planned ? Math.round(done / planned * 100) : 0;
+      return fmt(done) + " מתוך " + fmt(planned) + (planned ? " · " + pct + "%" : "");
+    }
+    var workDays = workDaysCard();
+    append(root, workDays);
 
     // ---- Tables ----
     var grid = h("div", { class: "tables-grid" });
@@ -557,17 +777,25 @@
     });
     append(grid, workersCard);
 
-    append(grid, editableTable({
+    var incomesCard = editableTable({
       title: "הכנסות", wide: true, table: "project_incomes", rows: d.incomes, projectId: id, foot: "incomes", footLabel: "סה״כ",
       columns: [
         { key: "title", label: "כותרת", type: "text" },
         { key: "amount", label: "כמות", type: "number" },
         { key: "price", label: "מחיר ליחידה", type: "number" },
         { label: "מחיר כולל", computed: function (r) { return fmt(num(r.amount) * num(r.price)); } },
+        { label: "בוצע", computed: function (r) { return progressText(r); } },
         { key: "description", label: "תיאור", type: "text" }
       ],
-      newRow: function () { return { title: "", amount: 0, price: 0, description: "" }; }
-    }));
+      newRow: function () { return { title: "", amount: 0, price: 0, description: "" }; },
+      onRowsChanged: function () {
+        var ids = {}; d.incomes.forEach(function (r) { ids[r.id] = true; });
+        dayItems = dayItems.filter(function (it) { return ids[it.income_id]; });
+        workDays.redraw();
+      }
+    });
+    append(grid, incomesCard);
+    workDays.setIncomesCard(incomesCard);
 
     var paymentsCard = editableTable({
       title: "תשלומים", table: "project_payments", rows: d.payments, projectId: id, foot: "paid", footLabel: "סה״כ",
@@ -584,6 +812,133 @@
     function refreshPayments() { paymentsCard.redraw(); }
 
     refreshStats();
+
+    // Work days: date, hours, number of workers, notes, and how much of each quote line was done
+    function workDaysCard() {
+      var card = h("div", { class: "card" });
+      var summary = h("p", { class: "hint", style: "margin:0 0 10px" });
+      var list = h("div", { class: "day-list" });
+      var openIds = {};
+      var incomesCard = null;
+      var addBtn = me.canEdit ? h("button", { class: "btn btn-primary btn-small", type: "button", text: "+ יום עבודה" }) : null;
+      append(card, [h("div", { class: "card-head" }, h("h2", { text: "ימי עבודה" }), addBtn), summary, list]);
+
+      if (addBtn) addBtn.addEventListener("click", async function () {
+        var row = await saver.now(function () {
+          return q(sb.from("project_work_days").insert({ project_id: id, work_date: new Date().toISOString().slice(0, 10), hours: 0, workers_count: 0, notes: "" }).select("*").single());
+        });
+        days.unshift(row); openIds[row.id] = true; redraw();
+      });
+
+      function refreshSummary() {
+        var hours = days.reduce(function (s, x) { return s + num(x.hours); }, 0);
+        var wd = days.reduce(function (s, x) { return s + num(x.workers_count); }, 0);
+        summary.textContent = days.length
+          ? days.length + " ימי עבודה · " + fmt(hours) + " שעות · " + fmt(wd) + " ימי-עובד (סך העובדים בכל הימים)"
+          : "עדיין לא נרשמו ימי עבודה" + (me.canEdit ? ". לחצו \"+ יום עבודה\" כדי לרשום יום." : ".");
+      }
+      function dayLabel(x) {
+        var items = dayItems.filter(function (it) { return it.work_day_id === x.id && num(it.quantity) > 0; }).length;
+        var wd = x.work_date ? new Date(x.work_date + "T00:00:00Z").toLocaleDateString("he-IL", { weekday: "short", timeZone: "UTC" }) : "";
+        return (wd ? wd + " " : "") + (fmtDate(x.work_date) || "ללא תאריך") + " · " + fmt(x.hours) + " שעות · " +
+          fmt(x.workers_count) + " עובדים" + (items ? " · הוספקו " + items + " פריטים" : "");
+      }
+      function redraw() {
+        days.sort(function (a, b) { return (b.work_date || "").localeCompare(a.work_date || "") || b.id - a.id; });
+        list.innerHTML = "";
+        days.forEach(function (x) { append(list, dayBlock(x)); });
+        refreshSummary();
+        if (incomesCard) incomesCard.redraw();
+      }
+      function dayBlock(x) {
+        var det = h("details", { class: "day", open: !!openIds[x.id] });
+        var sumEl = h("summary", { text: dayLabel(x) });
+        det.addEventListener("toggle", function () { openIds[x.id] = det.open; });
+        function relabel() { sumEl.textContent = dayLabel(x); refreshSummary(); }
+        function field(label, key, type, extra) {
+          var props = { type: type, value: type === "number" && !num(x[key]) ? "" : (x[key] || ""),
+            placeholder: type === "number" ? "0" : "", readonly: ro, step: type === "number" ? "any" : null,
+            inputmode: type === "number" ? "decimal" : null };
+          Object.keys(extra || {}).forEach(function (k) { props[k] = extra[k]; });
+          var el = h("input", props);
+          el.addEventListener(type === "date" ? "change" : "input", function () {
+            var v = type === "number" ? num(el.value) : el.value;
+            if (key === "workers_count") v = Math.max(0, Math.round(v));
+            if (type === "date" && !v) return;
+            x[key] = v; saveField("project_work_days", x.id, key, v); relabel();
+          });
+          return h("div", { class: "field" }, h("label", { text: label }), el);
+        }
+        var ta = h("textarea", { rows: "2", readonly: ro, placeholder: "מה נעשה, בעיות, דברים לזכור…" });
+        ta.value = x.notes || "";
+        ta.addEventListener("input", function () { x.notes = ta.value; saveField("project_work_days", x.id, "notes", ta.value); });
+        var body = h("div", { class: "day-body" },
+          h("div", { class: "form-grid" },
+            field("תאריך", "work_date", "date"),
+            field("שעות שהושקעו", "hours", "number"),
+            field("מספר עובדים", "workers_count", "number", { step: "1", inputmode: "numeric" })),
+          h("div", { class: "field", style: "margin-top:12px" }, h("label", { text: "הערות" }), ta));
+
+        // What was done that day, per quote line
+        var lines = d.incomes.filter(function (r) { return String(r.title || "").trim() || num(r.amount); });
+        if (lines.length) {
+          var tb = h("tbody");
+          lines.forEach(function (r) {
+            var existing = dayItems.filter(function (it) { return it.work_day_id === x.id && it.income_id === r.id; })[0];
+            var before = doneQty(r.id, x.id);
+            var left = h("span");
+            function refreshLeft(today) {
+              var rem = num(r.amount) - before - today;
+              left.textContent = fmt(rem);
+              left.className = rem < 0 ? "neg" : "";
+            }
+            var inp = h("input", { type: "number", step: "any", inputmode: "decimal", min: "0", placeholder: "0", readonly: ro,
+              value: existing && num(existing.quantity) ? existing.quantity : "" });
+            inp.addEventListener("input", function () {
+              var v = Math.max(0, num(inp.value));
+              var it = dayItems.filter(function (z) { return z.work_day_id === x.id && z.income_id === r.id; })[0];
+              if (it) it.quantity = v; else if (v) dayItems.push({ work_day_id: x.id, income_id: r.id, quantity: v });
+              refreshLeft(v); relabel();
+              if (incomesCard) incomesCard.redraw();
+              saver.later("wdi:" + x.id + ":" + r.id, function () {
+                return v
+                  ? q(sb.from("project_work_day_items").upsert({ work_day_id: x.id, income_id: r.id, quantity: v }, { onConflict: "work_day_id,income_id" }))
+                  : q(sb.from("project_work_day_items").delete().eq("work_day_id", x.id).eq("income_id", r.id));
+              });
+            });
+            refreshLeft(existing ? num(existing.quantity) : 0);
+            append(tb, h("tr", {},
+              h("td", { "data-label": "פריט", text: r.title || "(ללא כותרת)" }),
+              h("td", { class: "num", "data-label": "בהצעה", text: fmt(r.amount) }),
+              h("td", { class: "num", "data-label": "בוצע בימים אחרים", text: fmt(before) }),
+              h("td", { class: "num", "data-label": "בוצע ביום הזה" }, inp),
+              h("td", { class: "num", "data-label": "נשאר" }, left)));
+          });
+          append(body, h("div", { style: "margin-top:12px" },
+            h("div", { class: "hint", style: "margin:0 0 4px", text: "מה הוספק ביום הזה (כמות מכל שורה בהצעה)" }),
+            h("div", { class: "table-wrap" }, h("table", { class: "stack" },
+              h("thead", {}, h("tr", {}, h("th", { text: "פריט" }), h("th", { class: "num", text: "בהצעה" }),
+                h("th", { class: "num", text: "בוצע בימים אחרים" }), h("th", { class: "num", text: "בוצע ביום הזה" }), h("th", { class: "num", text: "נשאר" }))),
+              tb))));
+        } else {
+          append(body, h("p", { class: "hint", text: "כדי לסמן מה הוספק, הוסיפו שורות לטבלת ההכנסות (שורות הצעת המחיר)." }));
+        }
+        if (me.canEdit) {
+          append(body, h("div", { style: "margin-top:10px" }, confirmButton("מחיקת יום העבודה", "ללחוץ שוב למחיקה", async function () {
+            await saver.now(function () { return q(sb.from("project_work_days").delete().eq("id", x.id)); });
+            days.splice(days.indexOf(x), 1);
+            dayItems = dayItems.filter(function (it) { return it.work_day_id !== x.id; });
+            redraw();
+          })));
+        }
+        append(det, [sumEl, body]);
+        return det;
+      }
+      card.setIncomesCard = function (c) { incomesCard = c; };
+      card.redraw = redraw;
+      redraw();
+      return card;
+    }
 
     // Picker to add a worker from the managed list
     function workerAdder(rows, redraw) {
@@ -641,7 +996,7 @@
           c.columns.forEach(function (col) {
             var td = h("td", { "data-label": col.label, class: col.type === "number" || col.computed ? "num" : "" });
             if (col.computed) {
-              var span = h("span", { text: col.computed(row) });
+              var span = h("span", { text: col.computed(row), dir: "auto" });
               computedEls.push({ el: span, col: col });
               append(td, span);
             } else if (col.type === "select") {
@@ -699,6 +1054,7 @@
             var r = c.newRow(); r.project_id = c.projectId; r.position = nextPos(c.rows);
             var row = await saver.now(function () { return q(sb.from(c.table).insert(r).select("*").single()); });
             c.rows.push(row); redraw(); refreshStats();
+            if (c.onRowsChanged) c.onRowsChanged();
             var inputs = tbody.querySelectorAll("tr:last-child input");
             if (inputs[0]) inputs[0].focus();
           } }));
@@ -725,15 +1081,22 @@
     }
     function draw() {
       tbody.innerHTML = "";
-      if (!data.customers.length) append(tbody, h("tr", {}, h("td", { colspan: 3, class: "hint", text: "אין עדיין לקוחות." })));
+      if (!data.customers.length) append(tbody, h("tr", {}, h("td", { colspan: 5, class: "hint", text: "אין עדיין לקוחות." })));
       data.customers.forEach(function (cu) {
         var input = h("input", { type: "text", value: cu.name, readonly: !me.canEdit });
         input.addEventListener("input", function () {
           var v = input.value.trim(); if (!v) return;
           cu.name = v; saveField("customers", cu.id, "name", v);
         });
+        function small(key, label) {
+          var el = h("input", { type: "text", value: cu[key] || "", readonly: !me.canEdit, style: "direction:ltr;text-align:right;min-width:110px" });
+          el.addEventListener("input", function () { cu[key] = el.value.trim(); saveField("customers", cu.id, key, cu[key]); });
+          return h("td", { "data-label": label }, el);
+        }
         append(tbody, h("tr", {},
           h("td", { "data-label": "שם הלקוח" }, input),
+          small("tax_id", "ח.פ / ת.ז"),
+          small("phone", "טלפון"),
           h("td", { "data-label": "פרויקטים" }, projectLinks(cu.id)),
           me.canEdit ? h("td", { class: "actions" }, confirmButton("✕", "למחוק?", async function () {
             await saver.now(function () { return q(sb.from("customers").delete().eq("id", cu.id)); });
@@ -748,7 +1111,7 @@
 
     var card = h("div", { class: "card" }, h("div", { class: "table-wrap" },
       h("table", { class: "stack" },
-        h("thead", {}, h("tr", {}, h("th", { text: "שם הלקוח" }), h("th", { text: "פרויקטים" }), me.canEdit ? h("th") : null)),
+        h("thead", {}, h("tr", {}, h("th", { text: "שם הלקוח" }), h("th", { text: "ח.פ / ת.ז" }), h("th", { text: "טלפון" }), h("th", { text: "פרויקטים" }), me.canEdit ? h("th") : null)),
         tbody)));
     if (me.canEdit) {
       var nameIn = h("input", { type: "text", placeholder: "שם לקוח חדש" });
@@ -757,7 +1120,7 @@
       form.addEventListener("submit", async function (e) {
         e.preventDefault();
         var v = nameIn.value.trim(); if (!v) return;
-        var row = await saver.now(function () { return q(sb.from("customers").insert({ name: v }).select("id, name").single()); });
+        var row = await saver.now(function () { return q(sb.from("customers").insert({ name: v }).select("id, name, tax_id, phone").single()); });
         data.customers.push(row); data.customers.sort(byName); nameIn.value = ""; draw();
       });
       append(card, form);

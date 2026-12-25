@@ -130,6 +130,7 @@ input[type="date"] { direction: ltr; text-align: right; }
 .tables-grid .card.wide { grid-column: 1 / -1; }
 td input[type="text"] { min-width: 140px; }
 td select { min-width: 130px; }
+td.num input { max-width: 130px; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 6px 6px; text-align: right; border-bottom: 1px solid var(--border); vertical-align: middle; }
@@ -158,6 +159,7 @@ td.actions { width: 1%; white-space: nowrap; }
   .card { padding: 12px; }
   .tables-grid { grid-template-columns: 1fr; }
   td input[type="text"], td select { min-width: 0; }
+  td.num input { max-width: none; }
   .stats { grid-template-columns: repeat(2, 1fr); }
   .stat .value { font-size: 18px; }
 
@@ -178,3 +180,20 @@ td.actions { width: 1%; white-space: nowrap; }
   table.stack tfoot tr { display: flex; justify-content: space-between; }
   table.stack tfoot td { width: auto; }
 }
+
+/* ---------- Work days ---------- */
+textarea {
+  font: inherit; font-size: 15px; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; width: 100%; resize: vertical;
+}
+textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+.day-list { display: flex; flex-direction: column; gap: 8px; }
+details.day { border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+details.day > summary {
+  cursor: pointer; padding: 10px 14px; font-weight: 600; list-style: none; display: flex; align-items: center; gap: 8px;
+}
+details.day > summary::-webkit-details-marker { display: none; }
+details.day > summary::before { content: "◂"; color: var(--muted); transition: transform .15s; }
+details.day[open] > summary::before { transform: rotate(-90deg); }
+details.day .day-body { padding: 4px 14px 14px; }
+details.day table.stack tbody tr { background: var(--surface); }
