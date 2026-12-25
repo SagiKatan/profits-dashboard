@@ -256,7 +256,8 @@
       { hash: "#/projects", label: "פרויקטים" },
       { hash: "#/customers", label: "לקוחות" },
       { hash: "#/summary", label: "סיכום לפי לקוח" },
-      { hash: "#/monthly", label: "סיכום חודשי" }
+      { hash: "#/monthly", label: "סיכום חודשי" },
+      { hash: "#/report", label: "דוח עובד יומי" }
     ];
     if (me.canSalaries) items.push({ hash: "#/workers", label: "עובדים ושכר" });
     if (me.isAdmin) items.push({ hash: "#/users", label: "משתמשים" });
@@ -275,7 +276,7 @@
   async function route() {
     var hash = location.hash || "#/projects";
     var m = hash.match(/^#\/project\/(\d+)$/);
-    renderNav(m ? "#/projects" : hash);
+    renderNav(m ? "#/projects" : hash.split("?")[0]);
     contentEl.innerHTML = "";
     append(contentEl, h("div", { class: "empty-state" }, h("p", { text: "טוען…" })));
     try {
@@ -285,6 +286,7 @@
       else if (hash === "#/monthly") await monthlyView();
       else if (hash === "#/workers" && me.canSalaries) await workersView();
       else if (hash === "#/users" && me.isAdmin) await usersView();
+      else if (hash.indexOf("#/report") === 0) await reportView();
       else await projectsView();
     } catch (err) { showError(err); }
     window.scrollTo(0, 0);
@@ -443,7 +445,7 @@
     var root = page("פרויקט חדש מהצעת מחיר", h("a", { class: "btn btn-secondary btn-small", href: "#/projects", text: "ביטול" }));
     append(root, h("p", { class: "hint", style: "margin-top:-8px;margin-bottom:16px",
       text: "זה מה שזוהה בקובץ " + file.name + ". אפשר לתקן כל שדה לפני היצירה. כל שורה תיכנס לפרויקט פעמיים: " +
-        "כהכנסה, עם המחיר שבהצעה, וכמוצר בהוצאות, עם הכמות ומחיר 0, כדי שתזינו את העלות שלכם." }));
+        "כהכנסה, עם המחיר שבהצעה, וכמוצר בהוצאות, עם המחיר שבהצעה כ\"מחיר ללקוח\" ועלות 0, כדי שתזינו את העלות שלכם." }));
 
     var warnings = (parsed.warnings || []).slice();
     var dup = parsed.quoteNumber && existing.filter(function (p) { return p.quote_number === parsed.quoteNumber; })[0];
@@ -558,7 +560,7 @@
               }))),
               // What we buy and install: same items and quantities, cost entered later
               q(sb.from("project_products").insert(lines.map(function (r, i) {
-                return { project_id: newId, position: i + 1, title: String(r.title).trim(), amount: num(r.amount), price: 0, description: "" };
+                return { project_id: newId, position: i + 1, title: String(r.title).trim(), amount: num(r.amount), price: 0, sale_price: num(r.price), description: "" };
               })))
             ]);
           });
@@ -613,6 +615,10 @@
       ? (await q(sb.from("project_work_day_items").select("*").in("work_day_id", days.map(function (x) { return x.id; }))))
           .filter(function (it) { return it.product_id; })
       : [];
+    var dayWorkers = days.length
+      ? await q(sb.from("project_work_day_workers").select("*").in("work_day_id", days.map(function (x) { return x.id; })))
+      : [];
+    var workerById = {}; allWorkers.forEach(function (w) { workerById[w.id] = w; });
 
     if (me.canSalaries && d.workers.length) {
       var sal = await q(sb.from("project_worker_salaries").select("*").in("project_worker_id", d.workers.map(function (w) { return w.id; })));
@@ -748,12 +754,14 @@
       columns: [
         { key: "title", label: "כותרת", type: "text" },
         { key: "amount", label: "כמות", type: "number" },
-        { key: "price", label: "מחיר ליחידה", type: "number" },
-        { label: "מחיר כולל", computed: function (r) { return fmt(num(r.amount) * num(r.price)); } },
+        { key: "price", label: "עלות ליחידה", type: "number" },
+        { key: "sale_price", label: "מחיר ללקוח ליח׳", type: "number" },
+        { label: "עלות כוללת", computed: function (r) { return fmt(num(r.amount) * num(r.price)); } },
+        { label: "רווח גולמי", computed: function (r) { return fmt(num(r.amount) * (num(r.sale_price) - num(r.price))); } },
         { label: "בוצע", computed: function (r) { return progressText(r); } },
         { key: "description", label: "תיאור", type: "text" }
       ],
-      newRow: function () { return { title: "", amount: 0, price: 0, description: "" }; },
+      newRow: function () { return { title: "", amount: 0, price: 0, sale_price: 0, description: "" }; },
       onRowsChanged: function () {
         var ids = {}; d.products.forEach(function (r) { ids[r.id] = true; });
         dayItems = dayItems.filter(function (it) { return ids[it.product_id]; });
@@ -848,11 +856,23 @@
           ? days.length + " ימי עבודה · " + fmt(hours) + " שעות · " + fmt(wd) + " ימי-עובד (סך העובדים בכל הימים)"
           : "עדיין לא נרשמו ימי עבודה" + (me.canEdit ? ". לחצו \"+ יום עבודה\" כדי לרשום יום." : ".");
       }
+      function dayNames(x) {
+        return dayWorkers.filter(function (dw) { return dw.work_day_id === x.id; })
+          .map(function (dw) { return workerById[dw.worker_id] ? workerById[dw.worker_id].name : "?"; });
+      }
+      function dayIncome(x) {
+        return dayItems.reduce(function (s, it) {
+          if (it.work_day_id !== x.id) return s;
+          var pr = d.products.filter(function (r) { return r.id === it.product_id; })[0];
+          return s + (pr ? num(it.quantity) * num(pr.sale_price) : 0);
+        }, 0);
+      }
       function dayLabel(x) {
-        var items = dayItems.filter(function (it) { return it.work_day_id === x.id && num(it.quantity) > 0; }).length;
+        var names = dayNames(x);
+        var inc = dayIncome(x);
         var wd = x.work_date ? new Date(x.work_date + "T00:00:00Z").toLocaleDateString("he-IL", { weekday: "short", timeZone: "UTC" }) : "";
         return (wd ? wd + " " : "") + (fmtDate(x.work_date) || "ללא תאריך") + " · " + fmt(x.hours) + " שעות · " +
-          fmt(x.workers_count) + " עובדים" + (items ? " · הוספקו " + items + " פריטים" : "");
+          (names.length ? names.join(", ") : fmt(x.workers_count) + " עובדים") + (inc ? " · הכנסה " + fmt(inc) : "");
       }
       // keepLines: redraw only the days, not the products table (used while typing in it)
       function redraw(keepLines) {
@@ -884,25 +904,56 @@
         var ta = h("textarea", { rows: "2", readonly: ro, placeholder: "מה נעשה, בעיות, דברים לזכור…" });
         ta.value = x.notes || "";
         ta.addEventListener("input", function () { x.notes = ta.value; saveField("project_work_days", x.id, "notes", ta.value); });
+        // Who worked that day: one checkbox per worker (active ones, plus anyone already marked)
+        var picked = {}; dayWorkers.forEach(function (dw) { if (dw.work_day_id === x.id) picked[dw.worker_id] = true; });
+        var choices = allWorkers.filter(function (w) { return w.active || picked[w.id]; });
+        var chips = h("div", { class: "chips" }, choices.length ? choices.map(function (w) {
+          var cb = h("input", { type: "checkbox", checked: !!picked[w.id], disabled: ro });
+          cb.addEventListener("change", async function () {
+            var on = cb.checked;
+            try {
+              if (on) {
+                var row = await saver.now(function () {
+                  return q(sb.from("project_work_day_workers").insert({ work_day_id: x.id, worker_id: w.id }).select("*").single());
+                });
+                dayWorkers.push(row);
+              } else {
+                await saver.now(function () {
+                  return q(sb.from("project_work_day_workers").delete().eq("work_day_id", x.id).eq("worker_id", w.id));
+                });
+                dayWorkers = dayWorkers.filter(function (dw) { return !(dw.work_day_id === x.id && dw.worker_id === w.id); });
+              }
+              x.workers_count = dayWorkers.filter(function (dw) { return dw.work_day_id === x.id; }).length;
+              saveField("project_work_days", x.id, "workers_count", x.workers_count);
+              relabel();
+            } catch (e) { cb.checked = !on; }
+          });
+          return h("label", { class: "chip" + (w.active ? "" : " inactive") }, cb, w.name);
+        }) : h("span", { class: "hint", text: "אין עובדים ברשימה." + (me.canSalaries ? " אפשר להוסיף במסך \"עובדים ושכר\"." : "") }));
         var body = h("div", { class: "day-body" },
           h("div", { class: "form-grid" },
             field("תאריך", "work_date", "date"),
-            field("שעות שהושקעו", "hours", "number"),
-            field("מספר עובדים", "workers_count", "number", { step: "1", inputmode: "numeric" })),
+            field("שעות שהושקעו", "hours", "number")),
+          h("div", { class: "field", style: "margin-top:12px" }, h("label", { text: "מי עבד ביום הזה" }), chips),
           h("div", { class: "field", style: "margin-top:12px" }, h("label", { text: "הערות" }), ta));
 
         // What was done that day, per product line of the project
         var lines = d.products.filter(function (r) { return String(r.title || "").trim() || num(r.amount); });
+        var dayTotalEl = null;
         if (lines.length) {
+          dayTotalEl = h("span", { text: fmt(dayIncome(x)) });
           var tb = h("tbody");
           lines.forEach(function (r) {
             var existing = dayItems.filter(function (it) { return it.work_day_id === x.id && it.product_id === r.id; })[0];
             var before = doneQty(r.id, x.id);
             var left = h("span");
+            var incEl = h("span");
             function refreshLeft(today) {
               var rem = num(r.amount) - before - today;
               left.textContent = fmt(rem);
               left.className = rem < 0 ? "neg" : "";
+              incEl.textContent = fmt(today * num(r.sale_price));
+              if (dayTotalEl) dayTotalEl.textContent = fmt(dayIncome(x));
             }
             var inp = h("input", { type: "number", step: "any", inputmode: "decimal", min: "0", placeholder: "0", readonly: ro,
               value: existing && num(existing.quantity) ? existing.quantity : "" });
@@ -924,14 +975,17 @@
               h("td", { class: "num", "data-label": "כמות בפרויקט", text: fmt(r.amount) }),
               h("td", { class: "num", "data-label": "בוצע בימים אחרים", text: fmt(before) }),
               h("td", { class: "num", "data-label": "בוצע ביום הזה" }, inp),
-              h("td", { class: "num", "data-label": "נשאר" }, left)));
+              h("td", { class: "num", "data-label": "נשאר" }, left),
+              h("td", { class: "num", "data-label": "הכנסה (מחיר ללקוח)" }, incEl)));
           });
           append(body, h("div", { style: "margin-top:12px" },
             h("div", { class: "hint", style: "margin:0 0 4px", text: "מה הוספק ביום הזה: כמה מכל מוצר בפרויקט. \"נשאר\" מחושב מכל ימי העבודה." }),
             h("div", { class: "table-wrap" }, h("table", { class: "stack" },
               h("thead", {}, h("tr", {}, h("th", { text: "מוצר" }), h("th", { class: "num", text: "כמות בפרויקט" }),
-                h("th", { class: "num", text: "בוצע בימים אחרים" }), h("th", { class: "num", text: "בוצע ביום הזה" }), h("th", { class: "num", text: "נשאר" }))),
-              tb))));
+                h("th", { class: "num", text: "בוצע בימים אחרים" }), h("th", { class: "num", text: "בוצע ביום הזה" }), h("th", { class: "num", text: "נשאר" }),
+                h("th", { class: "num", text: "הכנסה (מחיר ללקוח)" }))),
+              tb,
+              h("tfoot", {}, h("tr", {}, h("td", { colspan: 5, text: "הכנסה מההספק ביום הזה" }), h("td", { class: "num" }, dayTotalEl)))))));
         } else {
           append(body, h("p", { class: "hint", text: "כדי לסמן מה הוספק, הוסיפו מוצרים לטבלת \"הוצאות מוצרים\" בפרויקט." }));
         }
@@ -1251,14 +1305,14 @@
   // =====================================================================
   async function workersView() {
     var res = await Promise.all([
-      q(sb.from("workers").select("id, name, active").order("name")),
+      q(sb.from("workers").select("id, name, active, phone, notes").order("name")),
       q(sb.from("worker_salaries").select("worker_id, default_day_salary"))
     ]);
     var workers = res[0];
     var salBy = {}; res[1].forEach(function (s) { salBy[s.worker_id] = s.default_day_salary; });
     var root = page("עובדים ושכר");
     append(root, h("p", { class: "hint", style: "margin-top:-8px;margin-bottom:16px",
-      text: "השכר היומי כאן הוא ברירת המחדל לפרויקטים חדשים. שינוי שלו לא משנה פרויקטים קיימים. רק אדמין ומנהל רואים את המסך הזה." }));
+      text: "כל שדה נשמר מיד. שינוי שם מתעדכן בכל הפרויקטים וימי העבודה. השכר היומי הוא ברירת המחדל לפרויקטים חדשים, ושינוי שלו לא משנה פרויקטים קיימים. רק אדמין ומנהל רואים את המסך הזה." }));
     var tbody = h("tbody");
     function draw() {
       tbody.innerHTML = "";
@@ -1272,9 +1326,16 @@
         });
         var act = h("input", { type: "checkbox", checked: w.active, style: "width:auto;min-height:0" });
         act.addEventListener("change", function () { w.active = act.checked; saveField("workers", w.id, "active", act.checked); });
+        function textCell(key, label, ltr) {
+          var el = h("input", { type: ltr ? "tel" : "text", value: w[key] || "", style: ltr ? "direction:ltr;text-align:right" : null });
+          el.addEventListener("input", function () { w[key] = el.value; saveField("workers", w.id, key, el.value.trim()); });
+          return h("td", { "data-label": label }, el);
+        }
         append(tbody, h("tr", {},
           h("td", { "data-label": "שם" }, nameIn),
+          textCell("phone", "טלפון", true),
           h("td", { class: "num", "data-label": "שכר יומי (ברירת מחדל)" }, salIn),
+          textCell("notes", "הערות"),
           h("td", { "data-label": "פעיל" }, h("label", { style: "display:flex;gap:6px;align-items:center" }, act, "פעיל"))
         ));
       });
@@ -1287,7 +1348,7 @@
     form.addEventListener("submit", async function (e) {
       e.preventDefault();
       var v = nameNew.value.trim(); if (!v) return;
-      var row = await saver.now(function () { return q(sb.from("workers").insert({ name: v }).select("id, name, active").single()); });
+      var row = await saver.now(function () { return q(sb.from("workers").insert({ name: v }).select("id, name, active, phone, notes").single()); });
       var s = num(salNew.value);
       if (s) await saver.now(function () { return q(sb.from("worker_salaries").update({ default_day_salary: s }).eq("worker_id", row.id)); });
       salBy[row.id] = s; workers.push(row); workers.sort(byName);
@@ -1295,9 +1356,121 @@
     });
     append(root, h("div", { class: "card" }, h("div", { class: "table-wrap" },
       h("table", { class: "stack" },
-        h("thead", {}, h("tr", {}, h("th", { text: "שם" }), h("th", { class: "num", text: "שכר יומי (ברירת מחדל)" }), h("th", { text: "פעיל" }))),
+        h("thead", {}, h("tr", {}, h("th", { text: "שם" }), h("th", { text: "טלפון" }), h("th", { class: "num", text: "שכר יומי (ברירת מחדל)" }), h("th", { text: "הערות" }), h("th", { text: "פעיל" }))),
         tbody)), form,
       h("p", { class: "hint", text: "עובד לא פעיל לא יופיע ברשימת הבחירה בפרויקטים חדשים, אבל נשאר בפרויקטים הישנים." })));
+  }
+
+  // =====================================================================
+  // Daily report for one worker: what was done, and the income it produced
+  // =====================================================================
+  async function reportView() {
+    var params = new URLSearchParams((location.hash.split("?")[1]) || "");
+    var res = await Promise.all([
+      q(sb.from("workers").select("id, name, active").order("name")),
+      me.canSalaries ? q(sb.from("worker_salaries").select("worker_id, default_day_salary")) : Promise.resolve([])
+    ]);
+    var workers = res[0];
+    var salBy = {}; res[1].forEach(function (x) { salBy[x.worker_id] = num(x.default_day_salary); });
+    var nameById = {}; workers.forEach(function (w) { nameById[w.id] = w.name; });
+
+    var root = page("דוח עובד יומי");
+    var dateIn = h("input", { type: "date", value: params.get("date") || new Date().toISOString().slice(0, 10) });
+    var workerSel = h("select", {}, h("option", { value: "", text: "בחירת עובד…" }),
+      workers.map(function (w) { return h("option", { value: String(w.id), text: w.name + (w.active ? "" : " (לא פעיל)") }); }));
+    if (params.get("worker")) workerSel.value = params.get("worker");
+    var printBtn = h("button", { class: "btn btn-secondary", type: "button", text: "🖨️ הדפסה / PDF", onclick: function () { window.print(); } });
+    append(root, h("div", { class: "card no-print" }, h("div", { class: "form-grid" },
+      h("div", { class: "field" }, h("label", { text: "תאריך" }), dateIn),
+      h("div", { class: "field" }, h("label", { text: "עובד" }), workerSel),
+      h("div", { class: "field", style: "justify-content:flex-end" }, printBtn))));
+    var out = h("div", { class: "report" });
+    append(root, out);
+
+    async function run() {
+      var wid = Number(workerSel.value), date = dateIn.value;
+      history.replaceState(null, "", "#/report?date=" + date + (wid ? "&worker=" + wid : ""));
+      out.innerHTML = "";
+      if (!wid || !date) { append(out, h("div", { class: "card" }, h("p", { class: "hint", text: "בחרו תאריך ועובד כדי להפיק את הדוח." }))); printBtn.disabled = true; return; }
+      append(out, h("p", { class: "hint", text: "טוען…" }));
+
+      var dayRows = await q(sb.from("project_work_days").select("id, project_id, hours, notes, workers_count").eq("work_date", date));
+      var dayIds = dayRows.map(function (x) { return x.id; });
+      var dws = dayIds.length ? await q(sb.from("project_work_day_workers").select("work_day_id, worker_id").in("work_day_id", dayIds)) : [];
+      var mine = dayRows.filter(function (x) { return dws.some(function (dw) { return dw.work_day_id === x.id && dw.worker_id === wid; }); });
+      out.innerHTML = "";
+      var title = h("div", { class: "report-head" },
+        h("h2", { text: "דוח עבודה: " + nameById[wid] }),
+        h("div", { class: "hint", text: new Date(date + "T00:00:00Z").toLocaleDateString("he-IL", { weekday: "long", year: "numeric", month: "long", day: "numeric", timeZone: "UTC" }) }));
+      append(out, title);
+      if (!mine.length) {
+        printBtn.disabled = true;
+        append(out, h("div", { class: "card" }, h("p", { class: "hint", text: "לא נרשם יום עבודה של " + nameById[wid] + " בתאריך הזה. העובד צריך להיות מסומן ב\"מי עבד ביום הזה\" ביום העבודה של הפרויקט." })));
+        return;
+      }
+      printBtn.disabled = false;
+      var mineIds = mine.map(function (x) { return x.id; });
+      var projIds = mine.map(function (x) { return x.project_id; });
+      var r2 = await Promise.all([
+        q(sb.from("project_work_day_items").select("work_day_id, product_id, quantity").in("work_day_id", mineIds)),
+        q(sb.from("projects").select("id, name, customer_id, quote_number").in("id", projIds)),
+        q(sb.from("project_products").select("id, project_id, title, sale_price, position").in("project_id", projIds)),
+        q(sb.from("customers").select("id, name"))
+      ]);
+      var items = r2[0].filter(function (it) { return it.product_id; });
+      var projById = {}; r2[1].forEach(function (p) { projById[p.id] = p; });
+      var prodById = {}; r2[2].forEach(function (p) { prodById[p.id] = p; });
+      var custById = {}; r2[3].forEach(function (c) { custById[c.id] = c.name; });
+
+      var totalTeam = 0, totalShare = 0;
+      var sections = mine.map(function (day) {
+        var p = projById[day.project_id] || { name: "?" };
+        var team = dws.filter(function (dw) { return dw.work_day_id === day.id; }).map(function (dw) { return dw.worker_id; });
+        var others = team.filter(function (x) { return x !== wid; }).map(function (x) { return nameById[x] || "?"; });
+        var n = Math.max(team.length, 1);
+        var lines = items.filter(function (it) { return it.work_day_id === day.id && num(it.quantity) > 0; })
+          .map(function (it) { var pr = prodById[it.product_id] || {}; return { title: pr.title || "?", pos: pr.position || 0, qty: num(it.quantity), price: num(pr.sale_price) }; })
+          .sort(function (a, b) { return a.pos - b.pos; });
+        var teamIncome = lines.reduce(function (s, l) { return s + l.qty * l.price; }, 0);
+        var share = teamIncome / n;
+        totalTeam += teamIncome; totalShare += share;
+        var missingPrice = lines.some(function (l) { return !l.price; });
+        return h("div", { class: "card report-section" },
+          h("div", { class: "card-head" },
+            h("h2", {}, h("a", { href: "#/project/" + day.project_id, text: p.name })),
+            h("span", { class: "hint", style: "margin:0", text: (p.customer_id && custById[p.customer_id] ? custById[p.customer_id] : "") + (p.quote_number ? " · הצעת מחיר " + p.quote_number : "") })),
+          h("p", { class: others.length ? "team-note" : "hint", style: "margin:0 0 10px",
+            text: others.length ? "👥 עבד יחד עם: " + others.join(", ") + ". ההכנסה מחולקת שווה בין " + n + " העובדים." : "עבד לבד בפרויקט הזה." }),
+          lines.length ? h("div", { class: "table-wrap" }, h("table", { class: "stack" },
+            h("thead", {}, h("tr", {}, h("th", { text: "מה הוספק" }), h("th", { class: "num", text: "כמות" }), h("th", { class: "num", text: "מחיר ללקוח ליח׳" }), h("th", { class: "num", text: "הכנסה" }))),
+            h("tbody", {}, lines.map(function (l) {
+              return h("tr", {}, h("td", { "data-label": "מה הוספק", text: l.title }), h("td", { class: "num", "data-label": "כמות", text: fmt(l.qty) }),
+                h("td", { class: "num", "data-label": "מחיר ללקוח ליח׳", text: l.price ? fmt(l.price) : "—" }), h("td", { class: "num", "data-label": "הכנסה", text: fmt(l.qty * l.price) }));
+            })),
+            h("tfoot", {},
+              h("tr", {}, h("td", { colspan: 3, text: others.length ? "הכנסת הצוות בפרויקט" : "הכנסה מהפרויקט" }), h("td", { class: "num", text: fmt(teamIncome) })),
+              others.length ? h("tr", {}, h("td", { colspan: 3, text: "החלק של " + nameById[wid] + " (1/" + n + ")" }), h("td", { class: "num", text: fmt(share) })) : null)))
+            : h("p", { class: "hint", text: "לא סומן הספק ביום הזה בפרויקט." }),
+          missingPrice ? h("p", { class: "hint", text: "לחלק מהמוצרים אין \"מחיר ללקוח\", ולכן הם לא נספרים בהכנסה. אפשר להשלים בטבלת הוצאות המוצרים של הפרויקט." }) : null,
+          day.hours ? h("p", { class: "hint", text: "שעות שנרשמו לפרויקט ביום הזה: " + fmt(day.hours) }) : null,
+          day.notes ? h("p", { class: "report-notes", text: "הערות: " + day.notes }) : null);
+      });
+
+      var stats = [["פרויקטים ביום", String(mine.length)], ["הכנסת הצוותים", fmt(totalTeam)], ["ההכנסה של " + nameById[wid], fmt(totalShare)]];
+      if (me.canSalaries) {
+        var sal = salBy[wid] || 0;
+        stats.push(["שכר יומי", fmt(sal)], ["הכנסה פחות שכר", fmt(totalShare - sal)]);
+      }
+      append(out, h("div", { class: "stats" }, stats.map(function (st, i) {
+        var neg = me.canSalaries && i === 4 && totalShare - salBy[wid] < 0;
+        return h("div", { class: "stat" + (i === 2 ? " emph" : "") }, h("div", { class: "label", text: st[0] }),
+          h("div", { class: "value" + (neg ? " neg" : ""), text: st[1] }));
+      })));
+      append(out, sections);
+    }
+    dateIn.addEventListener("change", run);
+    workerSel.addEventListener("change", run);
+    await run();
   }
 
   // =====================================================================

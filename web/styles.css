@@ -197,3 +197,28 @@ details.day > summary::before { content: "◂"; color: var(--muted); transition:
 details.day[open] > summary::before { transform: rotate(-90deg); }
 details.day .day-body { padding: 4px 14px 14px; }
 details.day table.stack tbody tr { background: var(--surface); }
+
+/* ---------- Worker chips on a work day ---------- */
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface); cursor: pointer; user-select: none; min-height: 38px;
+}
+.chip input { width: auto; min-height: 0; margin: 0; accent-color: var(--accent); }
+.chip:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.chip.inactive { opacity: .7; }
+
+/* ---------- Daily worker report ---------- */
+.report-head { margin: 4px 0 12px; }
+.report-head h2 { margin: 0; font-size: 20px; }
+.team-note { background: var(--accent-soft); color: var(--text); border-radius: 8px; padding: 8px 12px; }
+.report-notes { white-space: pre-wrap; margin: 8px 0 0; }
+
+@media print {
+  .topbar, .nav, .no-print, .page-head, .add-row { display: none !important; }
+  body { background: #fff; color: #000; }
+  .content { padding: 0; max-width: none; }
+  .card, .stat { box-shadow: none; border-color: #bbb; break-inside: avoid; }
+  a { color: #000; text-decoration: none; }
+  .report-section { page-break-inside: avoid; }
+}
