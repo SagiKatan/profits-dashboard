@@ -442,7 +442,8 @@
 
     var root = page("פרויקט חדש מהצעת מחיר", h("a", { class: "btn btn-secondary btn-small", href: "#/projects", text: "ביטול" }));
     append(root, h("p", { class: "hint", style: "margin-top:-8px;margin-bottom:16px",
-      text: "זה מה שזוהה בקובץ " + file.name + ". אפשר לתקן כל שדה לפני היצירה. שורות ההצעה ייכנסו לפרויקט כהכנסות." }));
+      text: "זה מה שזוהה בקובץ " + file.name + ". אפשר לתקן כל שדה לפני היצירה. כל שורה תיכנס לפרויקט פעמיים: " +
+        "כהכנסה, עם המחיר שבהצעה, וכמוצר בהוצאות, עם הכמות ומחיר 0, כדי שתזינו את העלות שלכם." }));
 
     var warnings = (parsed.warnings || []).slice();
     var dup = parsed.quoteNumber && existing.filter(function (p) { return p.quote_number === parsed.quoteNumber; })[0];
@@ -504,7 +505,7 @@
     }
     draw();
     var totalsNote = parsed.subtotal !== null && parsed.subtotal !== undefined
-      ? "בהצעה: לפני מע״מ " + fmt(parsed.subtotal) + (parsed.total !== null ? " · כולל מע״מ " + fmt(parsed.total) : "") + ". הפרויקט נשמר לפני מע״מ, כמו שאר ההכנסות."
+      ? "בהצעה: לפני מע״מ " + fmt(parsed.subtotal) + (parsed.total !== null ? " · כולל מע״מ " + fmt(parsed.total) : "") + ". ההכנסות נשמרות לפני מע״מ."
       : "";
     append(root, h("div", { class: "card" },
       h("h2", { text: "שורות ההצעה (" + rows.length + ")" }),
@@ -550,9 +551,16 @@
         var lines = rows.filter(function (r) { return String(r.title).trim() || num(r.price); });
         if (lines.length) {
           await saver.now(function () {
-            return q(sb.from("project_incomes").insert(lines.map(function (r, i) {
-              return { project_id: newId, position: i + 1, title: String(r.title).trim(), amount: num(r.amount), price: num(r.price), description: "" };
-            })));
+            return Promise.all([
+              // What the customer pays: the quote's prices
+              q(sb.from("project_incomes").insert(lines.map(function (r, i) {
+                return { project_id: newId, position: i + 1, title: String(r.title).trim(), amount: num(r.amount), price: num(r.price), description: "" };
+              }))),
+              // What we buy and install: same items and quantities, cost entered later
+              q(sb.from("project_products").insert(lines.map(function (r, i) {
+                return { project_id: newId, position: i + 1, title: String(r.title).trim(), amount: num(r.amount), price: 0, description: "" };
+              })))
+            ]);
           });
         }
         // Keep the original PDF with the project
@@ -602,7 +610,8 @@
     var allWorkers = res[7];
     var days = res[8];
     var dayItems = days.length
-      ? await q(sb.from("project_work_day_items").select("*").in("work_day_id", days.map(function (x) { return x.id; })))
+      ? (await q(sb.from("project_work_day_items").select("*").in("work_day_id", days.map(function (x) { return x.id; }))))
+          .filter(function (it) { return it.product_id; })
       : [];
 
     if (me.canSalaries && d.workers.length) {
@@ -716,9 +725,9 @@
     }
 
     // ---- Work days ----
-    function doneQty(incomeId, exceptDayId) {
+    function doneQty(productId, exceptDayId) {
       return dayItems.reduce(function (s, it) {
-        return it.income_id === incomeId && it.work_day_id !== exceptDayId ? s + num(it.quantity) : s;
+        return it.product_id === productId && it.work_day_id !== exceptDayId ? s + num(it.quantity) : s;
       }, 0);
     }
     function progressText(r) {
@@ -734,17 +743,26 @@
     var grid = h("div", { class: "tables-grid" });
     append(root, grid);
 
-    append(grid, editableTable({
+    var productsCard = editableTable({
       title: "הוצאות מוצרים", wide: true, table: "project_products", rows: d.products, projectId: id, foot: "products", footLabel: "סה״כ",
       columns: [
         { key: "title", label: "כותרת", type: "text" },
         { key: "amount", label: "כמות", type: "number" },
         { key: "price", label: "מחיר ליחידה", type: "number" },
         { label: "מחיר כולל", computed: function (r) { return fmt(num(r.amount) * num(r.price)); } },
+        { label: "בוצע", computed: function (r) { return progressText(r); } },
         { key: "description", label: "תיאור", type: "text" }
       ],
-      newRow: function () { return { title: "", amount: 0, price: 0, description: "" }; }
-    }));
+      newRow: function () { return { title: "", amount: 0, price: 0, description: "" }; },
+      onRowsChanged: function () {
+        var ids = {}; d.products.forEach(function (r) { ids[r.id] = true; });
+        dayItems = dayItems.filter(function (it) { return ids[it.product_id]; });
+        workDays.redraw();
+      },
+      onCellChanged: function () { workDays.redraw(true); }
+    });
+    append(grid, productsCard);
+    workDays.setLinesCard(productsCard);
 
     append(grid, editableTable({
       title: "הוצאות אחרות", table: "project_other_expenses", rows: d.other, projectId: id, foot: "other", footLabel: "סה״כ",
@@ -784,18 +802,11 @@
         { key: "amount", label: "כמות", type: "number" },
         { key: "price", label: "מחיר ליחידה", type: "number" },
         { label: "מחיר כולל", computed: function (r) { return fmt(num(r.amount) * num(r.price)); } },
-        { label: "בוצע", computed: function (r) { return progressText(r); } },
         { key: "description", label: "תיאור", type: "text" }
       ],
-      newRow: function () { return { title: "", amount: 0, price: 0, description: "" }; },
-      onRowsChanged: function () {
-        var ids = {}; d.incomes.forEach(function (r) { ids[r.id] = true; });
-        dayItems = dayItems.filter(function (it) { return ids[it.income_id]; });
-        workDays.redraw();
-      }
+      newRow: function () { return { title: "", amount: 0, price: 0, description: "" }; }
     });
     append(grid, incomesCard);
-    workDays.setIncomesCard(incomesCard);
 
     var paymentsCard = editableTable({
       title: "תשלומים", table: "project_payments", rows: d.payments, projectId: id, foot: "paid", footLabel: "סה״כ",
@@ -819,7 +830,7 @@
       var summary = h("p", { class: "hint", style: "margin:0 0 10px" });
       var list = h("div", { class: "day-list" });
       var openIds = {};
-      var incomesCard = null;
+      var linesCard = null;
       var addBtn = me.canEdit ? h("button", { class: "btn btn-primary btn-small", type: "button", text: "+ יום עבודה" }) : null;
       append(card, [h("div", { class: "card-head" }, h("h2", { text: "ימי עבודה" }), addBtn), summary, list]);
 
@@ -843,12 +854,13 @@
         return (wd ? wd + " " : "") + (fmtDate(x.work_date) || "ללא תאריך") + " · " + fmt(x.hours) + " שעות · " +
           fmt(x.workers_count) + " עובדים" + (items ? " · הוספקו " + items + " פריטים" : "");
       }
-      function redraw() {
+      // keepLines: redraw only the days, not the products table (used while typing in it)
+      function redraw(keepLines) {
         days.sort(function (a, b) { return (b.work_date || "").localeCompare(a.work_date || "") || b.id - a.id; });
         list.innerHTML = "";
         days.forEach(function (x) { append(list, dayBlock(x)); });
         refreshSummary();
-        if (incomesCard) incomesCard.redraw();
+        if (linesCard && keepLines !== true) linesCard.redraw();
       }
       function dayBlock(x) {
         var det = h("details", { class: "day", open: !!openIds[x.id] });
@@ -879,12 +891,12 @@
             field("מספר עובדים", "workers_count", "number", { step: "1", inputmode: "numeric" })),
           h("div", { class: "field", style: "margin-top:12px" }, h("label", { text: "הערות" }), ta));
 
-        // What was done that day, per quote line
-        var lines = d.incomes.filter(function (r) { return String(r.title || "").trim() || num(r.amount); });
+        // What was done that day, per product line of the project
+        var lines = d.products.filter(function (r) { return String(r.title || "").trim() || num(r.amount); });
         if (lines.length) {
           var tb = h("tbody");
           lines.forEach(function (r) {
-            var existing = dayItems.filter(function (it) { return it.work_day_id === x.id && it.income_id === r.id; })[0];
+            var existing = dayItems.filter(function (it) { return it.work_day_id === x.id && it.product_id === r.id; })[0];
             var before = doneQty(r.id, x.id);
             var left = h("span");
             function refreshLeft(today) {
@@ -896,32 +908,32 @@
               value: existing && num(existing.quantity) ? existing.quantity : "" });
             inp.addEventListener("input", function () {
               var v = Math.max(0, num(inp.value));
-              var it = dayItems.filter(function (z) { return z.work_day_id === x.id && z.income_id === r.id; })[0];
-              if (it) it.quantity = v; else if (v) dayItems.push({ work_day_id: x.id, income_id: r.id, quantity: v });
+              var it = dayItems.filter(function (z) { return z.work_day_id === x.id && z.product_id === r.id; })[0];
+              if (it) it.quantity = v; else if (v) dayItems.push({ work_day_id: x.id, product_id: r.id, quantity: v });
               refreshLeft(v); relabel();
-              if (incomesCard) incomesCard.redraw();
+              if (linesCard) linesCard.redraw();
               saver.later("wdi:" + x.id + ":" + r.id, function () {
                 return v
-                  ? q(sb.from("project_work_day_items").upsert({ work_day_id: x.id, income_id: r.id, quantity: v }, { onConflict: "work_day_id,income_id" }))
-                  : q(sb.from("project_work_day_items").delete().eq("work_day_id", x.id).eq("income_id", r.id));
+                  ? q(sb.from("project_work_day_items").upsert({ work_day_id: x.id, product_id: r.id, quantity: v }, { onConflict: "work_day_id,product_id" }))
+                  : q(sb.from("project_work_day_items").delete().eq("work_day_id", x.id).eq("product_id", r.id));
               });
             });
             refreshLeft(existing ? num(existing.quantity) : 0);
             append(tb, h("tr", {},
-              h("td", { "data-label": "פריט", text: r.title || "(ללא כותרת)" }),
-              h("td", { class: "num", "data-label": "בהצעה", text: fmt(r.amount) }),
+              h("td", { "data-label": "מוצר", text: r.title || "(ללא כותרת)" }),
+              h("td", { class: "num", "data-label": "כמות בפרויקט", text: fmt(r.amount) }),
               h("td", { class: "num", "data-label": "בוצע בימים אחרים", text: fmt(before) }),
               h("td", { class: "num", "data-label": "בוצע ביום הזה" }, inp),
               h("td", { class: "num", "data-label": "נשאר" }, left)));
           });
           append(body, h("div", { style: "margin-top:12px" },
-            h("div", { class: "hint", style: "margin:0 0 4px", text: "מה הוספק ביום הזה (כמות מכל שורה בהצעה)" }),
+            h("div", { class: "hint", style: "margin:0 0 4px", text: "מה הוספק ביום הזה: כמה מכל מוצר בפרויקט. \"נשאר\" מחושב מכל ימי העבודה." }),
             h("div", { class: "table-wrap" }, h("table", { class: "stack" },
-              h("thead", {}, h("tr", {}, h("th", { text: "פריט" }), h("th", { class: "num", text: "בהצעה" }),
+              h("thead", {}, h("tr", {}, h("th", { text: "מוצר" }), h("th", { class: "num", text: "כמות בפרויקט" }),
                 h("th", { class: "num", text: "בוצע בימים אחרים" }), h("th", { class: "num", text: "בוצע ביום הזה" }), h("th", { class: "num", text: "נשאר" }))),
               tb))));
         } else {
-          append(body, h("p", { class: "hint", text: "כדי לסמן מה הוספק, הוסיפו שורות לטבלת ההכנסות (שורות הצעת המחיר)." }));
+          append(body, h("p", { class: "hint", text: "כדי לסמן מה הוספק, הוסיפו מוצרים לטבלת \"הוצאות מוצרים\" בפרויקט." }));
         }
         if (me.canEdit) {
           append(body, h("div", { style: "margin-top:10px" }, confirmButton("מחיקת יום העבודה", "ללחוץ שוב למחיקה", async function () {
@@ -934,7 +946,7 @@
         append(det, [sumEl, body]);
         return det;
       }
-      card.setIncomesCard = function (c) { incomesCard = c; };
+      card.setLinesCard = function (c) { linesCard = c; };
       card.redraw = redraw;
       redraw();
       return card;
@@ -1030,6 +1042,7 @@
           function update() {
             computedEls.forEach(function (x) { x.el.textContent = x.col.computed(row); });
             refreshStats();
+            if (c.onCellChanged) { clearTimeout(c._cellTimer); c._cellTimer = setTimeout(c.onCellChanged, 800); }
           }
           if (me.canEdit) {
             append(tr, h("td", { class: "actions" }, confirmButton("✕", "למחוק?", async function () {
